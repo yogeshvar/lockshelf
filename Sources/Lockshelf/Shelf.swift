@@ -24,8 +24,9 @@ final class Shelf: ObservableObject {
     /// Runs the command off the main thread and calls back on it.
     private func run(_ args: [String], input: String = "", then: @escaping (Result) -> Void) {
         let p = Process(), out = Pipe(), err = Pipe(), stdin = Pipe()
-        p.executableURL = cli
-        p.arguments = args
+        // Through python3, because macOS blocks direct runs of a downloaded, un-notarized script.
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["python3", cli.path] + args
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -96,7 +97,7 @@ final class Shelf: ObservableObject {
 
     /// Setup asks for the recovery passphrase, so it happens in Terminal and never in this app.
     func openSetup(joining: Bool) {
-        let tool = "'" + cli.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let tool = "python3 '" + cli.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let step = joining
             ? "printf 'Your store (owner/repo): '; read -r repo; \(tool) join \"$repo\""
             : "\(tool) init"

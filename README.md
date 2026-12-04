@@ -16,7 +16,13 @@ brew install --cask yogeshvar/tap/lockshelf
 
 The app isn't notarized by Apple, so macOS blocks the first launch. Open it once, then go to System Settings → Privacy & Security and click **Open Anyway**.
 
-**Linux** (command only). Install [`age`](https://github.com/FiloSottile/age/releases) 1.3 or newer, `git`, `python3` and [`gh`](https://cli.github.com), then:
+**Linux** (command only), with [Homebrew](https://brew.sh):
+
+```sh
+brew install yogeshvar/tap/lockshelf-cli gh
+```
+
+Or without it: install [`age`](https://github.com/FiloSottile/age/releases) 1.3 or newer, `git`, `python3` and [`gh`](https://cli.github.com), then:
 
 ```sh
 mkdir -p ~/.local/bin
