@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""lockshelf: encrypted secrets on this machine, synced through a private git repo.
+
+  lockshelf init [git-url]         first machine: create the store (default: private GitHub repo lockshelf-store)
+  lockshelf join <owner/repo|url>  another or freshly reset machine: needs the recovery passphrase
+
+  lockshelf add NAME               save a secret (typed hidden, or piped in)
+  lockshelf file PATH...           save files or folders from your home folder
+  lockshelf ls [text]              list names (no unlock needed)
+  lockshelf get NAME               print a secret or file
+  lockshelf copy NAME              copy it to the clipboard
+  lockshelf run NAME... -- CMD     run CMD with secrets / .env files loaded as variables
+  lockshelf restore [--force] [PREFIX...]   put saved files back; existing files are kept unless --force
+  lockshelf rm NAME                delete
+  lockshelf sync                   pull and push
+
+How it works: one store key encrypts everything. On a Mac it is locked to the Secure
+Enclave (Touch ID or your login password); on Linux, to a passphrase. The git repo only
+gets encrypted files, plus the store key locked with your recovery passphrase. File and
+secret names are not encrypted. Needs age 1.3+, and age-plugin-se on a Mac.
+"""
+import getpass
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HOME = Path.home()
+STORE = Path(os.environ.get("LOCKSHELF_STORE", HOME / ".local/share/lockshelf"))   # git repo, encrypted files only
+CONF = Path(os.environ.get("LOCKSHELF_CONF", HOME / ".config/lockshelf"))          # this machine's lock, never synced
+KEY, ENCLAVE, PUB = CONF / "key.age", CONF / "enclave.txt", CONF / "store.pub"
+MAC = sys.platform == "darwin"
+SKIP = {"node_modules", "agent", "cache", ".DS_Store", "known_hosts.old"}
+
+# Marked "concealed" so clipboard managers such as Raycast don't keep it.
+MAC_COPY = """ObjC.import('AppKit');
+var d = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+var s = $.NSString.alloc.initWithDataEncoding(d, 4), p = $.NSPasteboard.generalPasteboard;
+p.clearContents; p.setStringForType(s, 'public.utf8-plain-text');
+p.setStringForType('', 'org.nspasteboard.ConcealedType'); ''"""
+
+
+def die(msg):
+    sys.exit(f"lockshelf: {msg}")
+
+
+def run(cmd, data=None, fail="command failed", quiet=False):
+    p = subprocess.run([str(c) for c in cmd], input=data, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL if quiet else None)
+    if p.returncode:
+        die(fail)
+    return p.stdout
+
+
+def git(*args, quiet=False):
+    # fixed identity: no personal details needed, and works on a machine with no git config
+    cmd = ["git", "-C", str(STORE), "-c", "user.name=lockshelf", "-c", "user.email=lockshelf@localhost", "-c", "commit.gpgsign=false"]
+    return subprocess.run(cmd + list(args), stdout=subprocess.PIPE, text=True,
+                          stderr=subprocess.DEVNULL if quiet else None)
+
+
+# ---- keys ----
+
+def enclave_recipient():
+    # post-quantum keys need a recent macOS; older ones fall back to classic keys
+    for pq in (["--pq"], []):
+        if not ENCLAVE.exists():
+            subprocess.run(["age-plugin-se", "keygen", *pq, "--access-control", "any-biometry-or-passcode",
+                            "-o", str(ENCLAVE)], capture_output=True)
+        p = subprocess.run(["age-plugin-se", "recipients", *pq, "-i", str(ENCLAVE)], capture_output=True, text=True)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    die("could not create a Secure Enclave key")
+
+
+def lock_to_this_machine(key):
+    CONF.mkdir(parents=True, exist_ok=True)
+    if MAC:
+        recipient = enclave_recipient()
+        run(["age", "-r", recipient, "-o", KEY], key, "could not lock the key to this Mac")
+    else:
+        print("\nPassphrase for THIS machine (you type it each time you read a secret):", file=sys.stderr)
+        run(["age", "-p", "-o", KEY], key, "could not lock the key")
+    # kept locally, so a tampered repo can't swap the key new secrets are encrypted to
+    PUB.write_bytes(run(["age-keygen", "-y"], key))
+
+
+def unlock():
+    if not KEY.exists():
+        die("not set up here. Run: lockshelf init (first machine) or lockshelf join <owner/repo>")
+    return run(["age", "-d", *(["-i", ENCLAVE] if ENCLAVE.exists() else []), KEY], fail="not unlocked")
+
+
+def decrypt(key, path):
+    return run(["age", "-d", "-i", "-", path], key, f"could not decrypt {path.name}")
+
+
+def encrypt(data, path):
+    if not PUB.exists():
+        die("not set up here. Run: lockshelf init (first machine) or lockshelf join <owner/repo>")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    run(["age", "-R", PUB, "-o", path], data, f"could not encrypt {path.name}")
+
+
+# ---- names ----
+
+def value_path(name):
+    if not re.fullmatch(r"[A-Za-z0-9_][\w.-]*", name):
+        die("names can use letters, digits, _ . -")
+    return STORE / "values" / f"{name}.age"
+
+
+def items():
+    """{name: encrypted path}; saved files are named by their path under ~"""
+    out = {}
+    for kind in ("files", "values"):
+        for d, _, fs in os.walk(STORE / kind):
+            for f in fs:
+                p = Path(d, f)
+                if f.endswith(".age") and not p.is_symlink():
+                    out[str(p.relative_to(STORE / kind))[:-4]] = p
+    return out
+
+
+def find(name):
+    all_ = items()
+    if name not in all_:
+        try:
+            name = str(Path(os.path.abspath(os.path.expanduser(name))).relative_to(HOME))
+        except ValueError:
+            pass
+    if name not in all_:
+        die(f"nothing saved as '{name}' (see: lockshelf ls)")
+    return name, all_[name]
+
+
+def parse_env(text):
+    env = {}
+    pat = r"""^[ \t]*(?:export[ \t]+)?([A-Za-z_]\w*)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|'[^']*'|[^\n]*)"""
+    for k, v in re.findall(pat, text, re.M | re.S):
+        if v[:1] == '"' and len(v) > 1 and v[-1] == '"':
+            v = re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m[1], m[1]), v[1:-1])
+        elif v[:1] == "'" and len(v) > 1 and v[-1] == "'":
+            v = v[1:-1]
+        else:
+            v = re.sub(r"(^|\s+)#.*", "", v).strip()
+        env[k] = v
+    return env
+
+
+# ---- sync ----
+
+def sync():
+    git("add", "-A")
+    if git("diff", "--cached", "--quiet").returncode:
+        git("commit", "-qm", "update")
+    if git("remote", "get-url", "origin", quiet=True).returncode:
+        print("lockshelf: saved on this machine only (no remote)", file=sys.stderr)
+        return False
+    heads = git("ls-remote", "--heads", "origin", "main", quiet=True)
+    if heads.returncode:
+        print("lockshelf: saved here, but can't reach the remote. Run 'lockshelf sync' later", file=sys.stderr)
+        return False
+    if heads.stdout and git("pull", "-q", "--rebase", "origin", "main").returncode:
+        git("rebase", "--abort", quiet=True)
+        print(f"lockshelf: the same secret changed on two machines. Resolve with git in {STORE}", file=sys.stderr)
+        return False
+    if git("push", "-q", "-u", "origin", "main").returncode:
+        print("lockshelf: saved here, but the push failed. Run 'lockshelf sync' later", file=sys.stderr)
+        return False
+    return True
+
+
+# ---- commands ----
+
+def cmd_init(args):
+    if STORE.exists() or KEY.exists():
+        die(f"already set up ({STORE})")
+    key = run(["age-keygen"], fail="age-keygen failed", quiet=True)
+    with tempfile.TemporaryDirectory() as t:
+        rec = Path(t, "recovery.age")
+        print("Recovery passphrase: opens everything on a new or reset machine.\n"
+              "Press Enter to get a strong one generated, then save it in a password manager.", file=sys.stderr)
+        run(["age", "-p", "-o", rec], key, "no recovery passphrase set; nothing was created")
+        print("\nType it once more, to check you saved it:", file=sys.stderr)
+        if run(["age", "-d", rec], fail="that didn't match; nothing was created") != key:
+            die("recovery check failed; nothing was created")
+        lock_to_this_machine(key)
+        STORE.mkdir(parents=True)
+        shutil.copy(rec, STORE / "recovery.age")
+    git("init", "-q", "-b", "main")
+    if args:
+        git("remote", "add", "origin", args[0])
+    elif shutil.which("gh"):
+        if subprocess.run(["gh", "repo", "create", "lockshelf-store", "--private", "--source", str(STORE),
+                           "--remote", "origin"], stdout=subprocess.DEVNULL).returncode:
+            print(f"lockshelf: couldn't create the GitHub repo. Add one: git -C {STORE} remote add origin <url>", file=sys.stderr)
+    if sync():
+        print("Ready and synced. Try: lockshelf add NAME")
+
+
+def cmd_join(args):
+    if len(args) != 1:
+        die("usage: lockshelf join <owner/repo|git-url>")
+    if KEY.exists():
+        die("this machine is already set up")
+    if not STORE.exists():
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        gh = re.fullmatch(r"[\w.-]+/[\w.-]+", args[0]) and shutil.which("gh")
+        if subprocess.run([*(["gh", "repo", "clone"] if gh else ["git", "clone", "-q"]), args[0], str(STORE)]).returncode:
+            die("clone failed (signed in? try: gh auth login && gh auth setup-git)")
+    print("Recovery passphrase:", file=sys.stderr)
+    lock_to_this_machine(run(["age", "-d", STORE / "recovery.age"], fail="wrong passphrase; run lockshelf join again"))
+    print(f"Ready: {len(items())} items. Try: lockshelf ls")
+
+
+def cmd_add(args):
+    if len(args) != 1:
+        die("usage: lockshelf add NAME   (the value is typed or piped in, never an argument)")
+    p = value_path(args[0])
+    v = getpass.getpass(f"{args[0]}: ") if sys.stdin.isatty() else sys.stdin.read().rstrip("\n")
+    if not v:
+        die("empty value, nothing saved")
+    encrypt(v.encode(), p)
+    sync()
+
+
+def walk(top):
+    for d, dirs, files in os.walk(top):
+        dirs[:] = [x for x in dirs if x not in SKIP]
+        yield from (Path(d, f) for f in files if f not in SKIP)
+
+
+def save_files(paths):
+    n = 0
+    for a in paths:
+        top = Path(os.path.abspath(os.path.expanduser(a)))
+        if not top.exists():
+            die(f"no such file: {a}")
+        for f in [top] if top.is_file() else walk(top):
+            if not f.is_file() or not f.stat().st_size:
+                continue   # sockets, empty files
+            try:
+                rel = f.relative_to(HOME)
+            except ValueError:
+                die(f"{f} is outside your home folder")
+            dest = STORE / "files" / f"{rel}.age"
+            encrypt(f.read_bytes(), dest)
+            dest.chmod(0o755 if os.access(f, os.X_OK) else 0o644)   # git keeps the executable bit
+            n += 1
+    sync()
+    print(f"Saved {n} files")
+
+
+def cmd_file(args):
+    save_files(args or die("usage: lockshelf file PATH..."))
+
+
+def cmd_ls(args):
+    for n in sorted(items()):
+        if not args or args[0].lower() in n.lower():
+            print(n)
+
+
+def cmd_get(args):
+    _, p = find(args[0] if args else die("usage: lockshelf get NAME"))
+    out = decrypt(unlock(), p)
+    sys.stdout.buffer.write(out)
+    if sys.stdout.isatty() and not out.endswith(b"\n"):
+        print()
+
+
+def cmd_copy(args):
+    name, p = find(args[0] if args else die("usage: lockshelf copy NAME"))
+    tool = ["osascript", "-l", "JavaScript", "-e", MAC_COPY] if MAC else \
+        next((c for c in (["wl-copy"], ["xclip", "-selection", "clipboard"]) if shutil.which(c[0])), None)
+    if not tool:
+        die("install wl-clipboard or xclip, or use: lockshelf get")
+    # no captured stdout: xclip and wl-copy stay running to serve the clipboard
+    subprocess.run(tool, input=decrypt(unlock(), p), stdout=subprocess.DEVNULL, check=True)
+    print(f"Copied {name}")
+
+
+def cmd_run(args):
+    if "--" not in args or args[0] == "--" or args[-1] == "--":
+        die("usage: lockshelf run NAME... -- COMMAND")
+    i = args.index("--")
+    found = [find(n) for n in args[:i]]
+    key, env = unlock(), dict(os.environ)
+    for name, p in found:
+        text = decrypt(key, p).decode()
+        env.update(parse_env(text) if (STORE / "files") in p.parents else {re.sub(r"\W", "_", name): text})
+    try:
+        os.execvpe(args[i + 1], args[i + 1:], env)
+    except FileNotFoundError:
+        die(f"command not found: {args[i + 1]}")
+
+
+def cmd_restore(args):
+    force, want = "--force" in args, [a.rstrip("/") for a in args if a != "--force"]
+    todo = [(n, p) for n, p in sorted(items().items()) if (STORE / "files") in p.parents
+            and (not want or any(n == w or n.startswith(w + "/") for w in want))]
+    key = unlock()
+    for name, p in todo:
+        dest = HOME / name
+        if dest.exists() and not force:
+            print(f"kept      {name}")
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        data = decrypt(key, p)
+        dest.write_bytes(data)
+        dest.chmod(0o700 if os.access(p, os.X_OK) else 0o600)
+        print(f"restored  {name}")
+
+
+def cmd_rm(args):
+    name, p = find(args[0] if args else die("usage: lockshelf rm NAME"))
+    p.unlink()
+    sync()
+    print(f"Deleted {name}")
+
+
+def cmd_sync(args):
+    sys.exit(0 if sync() else 1)
+
+
+def main():
+    os.umask(0o077)
+    cmd = globals().get("cmd_" + sys.argv[1]) if len(sys.argv) > 1 else None
+    if not cmd:
+        print(__doc__.strip())
+        sys.exit(len(sys.argv) > 1 and sys.argv[1] not in ("help", "-h", "--help"))
+    for t in ["age", "git"] + (["age-plugin-se"] if MAC else []):
+        if not shutil.which(t):
+            die(f"{t} is not installed")
+    if sys.argv[1] not in ("init", "join") and not STORE.exists():
+        die("not set up here. Run: lockshelf init (first machine) or lockshelf join <owner/repo>")
+    cmd(sys.argv[2:])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
